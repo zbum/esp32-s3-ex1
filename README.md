@@ -134,8 +134,10 @@ TinyGo 빌드 타겟은 `esp32s3-generic`. 이 타겟에는 `D0`, `LED` 같은 �
 
 ```bash
 make build                                       # build/firmware.bin 생성
-make flash PORT=/dev/cu.usbmodemXXXX             # espflasher로 적재
-make monitor PORT=/dev/cu.usbmodemXXXX           # 시리얼 모니터
+cp local.mk.example local.mk                     # 최초 1회: WiFi, push 주소 저장
+make flash                                       # espflasher로 적재
+make monitor                                     # 시리얼 모니터
+make all                                         # 적재 후 바로 모니터
 ```
 
 기본 빌드 타겟은 `esp32s3-generic`. 다른 보드면 `make build TARGET=...` 으로 재정의.

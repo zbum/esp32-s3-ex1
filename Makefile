@@ -1,6 +1,14 @@
+# Personal settings (WiFi password etc.), see local.mk.example.
+-include local.mk
+
+# TinyGo rejects Go versions newer than it supports.
+GOTOOLCHAIN ?= go1.26.0
+export GOTOOLCHAIN
+
 TARGET     ?= esp32s3-generic
 CHIP       ?= esp32s3
-PORT       ?= /dev/cu.usbmodem21101
+# The connected board; set PORT yourself when several are plugged in.
+PORT       ?= $(wildcard /dev/cu.usbmodem*)
 OUT        ?= build/firmware.bin
 BAUD       ?= 460800
 MON_BAUD   ?= 115200
@@ -19,13 +27,21 @@ ifneq ($(strip $(SSID)),)
 ifeq ($(strip $(PASSWORD)),)
 $(warning PASSWORD is empty: the board can only join an open WiFi network)
 endif
-LDFLAGS = -ldflags="\
- -X main.ssid=$(SSID) \
- -X main.password=$(PASSWORD) \
- -X main.pushURL=$(PUSH_URL) \
- -X main.pushJob=$(PUSH_JOB) \
- -X main.pushInstance=$(PUSH_INSTANCE)"
+# Values pass through two parsers, tinygo's -ldflags splitter and the shell, so
+# quote them for both. Passwords may then contain spaces, $, quotes and so on.
+ldquote = '$(subst ','"'"',$(1))'
+shquote = '$(subst ','\'',$(1))'
+LDFLAGS = -ldflags=$(call shquote,\
+ -X $(call ldquote,main.ssid=$(SSID)) \
+ -X $(call ldquote,main.password=$(PASSWORD)) \
+ -X $(call ldquote,main.pushURL=$(PUSH_URL)) \
+ -X $(call ldquote,main.pushJob=$(PUSH_JOB)) \
+ -X $(call ldquote,main.pushInstance=$(PUSH_INSTANCE)))
 endif
+
+# The port, or an error unless exactly one is known.
+CHECKED_PORT = $(if $(filter 1,$(words $(PORT))),$(PORT),$(error \
+  $(if $(PORT),several boards found: $(PORT). Choose one with PORT=<port>,no board found: check the USB cable or set PORT)))
 
 .PHONY: build flash monitor all clean test help
 
@@ -38,7 +54,7 @@ help:
 	@echo "  clean     - remove build artifacts"
 	@echo "  test      - run host-side go tests"
 	@echo ""
-	@echo "Variables (override with VAR=value):"
+	@echo "Variables (put them in local.mk, or override with VAR=value):"
 	@echo "  TARGET=$(TARGET)   CHIP=$(CHIP)"
 	@echo "  PORT=$(PORT)"
 	@echo "  BAUD=$(BAUD)   MON_BAUD=$(MON_BAUD)   RESET=$(RESET)"
@@ -48,13 +64,14 @@ help:
 
 build:
 	@mkdir -p $(dir $(OUT))
-	tinygo build -target $(TARGET) $(LDFLAGS) -o $(OUT) .
+	@echo "tinygo build -target $(TARGET) -o $(OUT)  (SSID=$(SSID) PUSH_URL=$(PUSH_URL) PUSH_INSTANCE=$(PUSH_INSTANCE))"
+	@tinygo build -target $(TARGET) $(LDFLAGS) -o $(OUT) .
 
 flash: build
-	$(ESPFLASHER) -port $(PORT) -chip $(CHIP) -baud $(BAUD) -reset $(RESET) $(OUT)
+	$(ESPFLASHER) -port $(CHECKED_PORT) -chip $(CHIP) -baud $(BAUD) -reset $(RESET) $(OUT)
 
 monitor:
-	tinygo monitor -port $(PORT) -baudrate $(MON_BAUD)
+	tinygo monitor -port $(CHECKED_PORT) -baudrate $(MON_BAUD)
 
 all: flash monitor
 

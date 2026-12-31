@@ -6,3 +6,4 @@ build/
 *.iml
 *.swp
 flash.sh
+local.mk

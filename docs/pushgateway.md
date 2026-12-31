@@ -69,7 +69,15 @@ sgp40_voc_index 102
 
 ## 3. 플래시 예시
 
-WiFi + Pushgateway 같이:
+매번 같은 값을 쓴다면 한 번만 `local.mk` 에 저장해 둔다 (git 에 올라가지 않음):
+
+```bash
+cp local.mk.example local.mk   # SSID, PASSWORD, PUSH_URL 등을 채운다
+make flash                     # 이후에는 인자 없이. 포트는 자동으로 찾는다
+make all                       # 플래시 후 시리얼 모니터까지
+```
+
+명령줄 값이 `local.mk` 보다 우선한다. 직접 모두 지정하려면:
 
 ```bash
 make flash \
@@ -82,7 +90,7 @@ make flash \
 WiFi 없이 (로컬 디스플레이/시리얼만):
 
 ```bash
-make flash PORT=/dev/cu.usbmodem21101
+make flash SSID= PORT=/dev/cu.usbmodem21101
 ```
 
 부트 직후 시리얼 / TFT 콘솔에 다음 줄이 보이면 정상:
@@ -185,7 +193,7 @@ gauge 로 잡고 싶으면 `internal/pushgateway/pushgateway.go` 의 호출부�
 | 증상 | 점검 |
 |------|------|
 | `wifi err: ...` | SSID/PASSWORD 오타, 2.4 GHz 대역인지 확인 (ESP32-S3 는 2.4 GHz only). |
-| `wifi err: ... (error 210)` | 공유기는 찾았지만 보안 설정이 맞지 않음. 대부분 `PASSWORD` 없이 빌드한 경우이며, 이때 부팅 로그에 `PASSWORD IS EMPTY` 가 나온다. 비밀번호에 `$` 가 있으면 make 에서는 `$$` 로 써야 한다. 비밀번호가 맞다면 공유기가 WPA3 전용이거나 PMF 필수인지 확인. |
+| `wifi err: ... (error 210)` | 공유기는 찾았지만 보안 설정이 맞지 않음. 대부분 `PASSWORD` 없이 빌드한 경우이며, 이때 부팅 로그에 `PASSWORD IS EMPTY` 가 나온다. 비밀번호의 `$` 는 `$$` 로, `local.mk` 안의 `#` 는 `\#` 로 써야 한다. 비밀번호가 맞다면 공유기가 WPA3 전용이거나 PMF 필수인지 확인. |
 | `push err: dial tcp: ...` | `PUSH_URL` 호스트가 보드와 같은 LAN 인지, 방화벽이 9091 열려 있는지. |
 | `push err: status 400` | 보통 body 가 빈 줄로 끝나지 않은 경우. `pushgateway.Push` 가 자동 trailing newline 을 붙이지만 메트릭 이름에 공백이 들어가면 거부됨. |
 | `push err: status 405` | URL 끝의 `job/.../instance/...` 경로 오타. 게이트웨이는 정확한 `/metrics/job/X` 형식을 요구. |

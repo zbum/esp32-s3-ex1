@@ -133,8 +133,8 @@ var (
 	ssid         string
 	password     string
 	pushURL      string
-	pushJob      = "esp32-s3-ex1"
-	pushInstance = "esp32-s3"
+	pushJob      string
+	pushInstance string
 )
 
 var (
@@ -582,6 +582,14 @@ func setupPusher() {
 	if pushURL == "" || link == nil {
 		say("push: disabled (no SSID or PUSH_URL)")
 		return
+	}
+	// Defaults live here because TinyGo 0.41 ignores -X for variables that
+	// are declared with a value.
+	if pushJob == "" {
+		pushJob = "esp32-s3-ex1"
+	}
+	if pushInstance == "" {
+		pushInstance = "esp32-s3"
 	}
 	full := pushURL + "/metrics/job/" + pushJob + "/instance/" + pushInstance
 	pusher = pushgateway.New(full, link.Dial)

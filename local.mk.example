@@ -1,0 +1,11 @@
+# Personal build settings. Copy to local.mk (git ignores it) and fill in:
+#   cp local.mk.example local.mk
+# Then "make flash" needs no arguments. Do not quote the values.
+# In PASSWORD write $ as $$ and # as \#.
+SSID          = YourSSID
+PASSWORD      = YourPassword
+PUSH_URL      = http://192.168.0.10:9091
+PUSH_INSTANCE = esp32-s3
+
+# Only needed when several boards are plugged in:
+# PORT        = /dev/cu.usbmodem2101
