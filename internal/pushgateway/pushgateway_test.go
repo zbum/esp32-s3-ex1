@@ -24,6 +24,9 @@ func TestAsyncCompletesWithoutBlockingCaller(t *testing.T) {
 		t.Fatal("Start returned false")
 	}
 	<-started
+	if !a.Busy() {
+		t.Fatal("Busy() = false while a push is running")
+	}
 	if a.Start("metric 2") {
 		t.Fatal("second Start should be rejected while push is running")
 	}
@@ -44,25 +47,13 @@ func TestAsyncCompletesWithoutBlockingCaller(t *testing.T) {
 	}
 }
 
-func TestAsyncDetectsStalledPush(t *testing.T) {
-	a := NewAsync(nil)
-	a.result = make(chan error, 1)
-	a.started = time.Unix(100, 0)
-	if a.Stalled(time.Unix(109, 0), 10*time.Second) {
-		t.Fatal("reported stalled before timeout")
-	}
-	if !a.Stalled(time.Unix(110, 0), 10*time.Second) {
-		t.Fatal("did not report stalled at timeout")
-	}
-}
-
 func TestPushSuccess(t *testing.T) {
 	url := serveOnce(t, func(conn net.Conn) {
 		readRequest(t, conn)
 		fmt.Fprint(conn, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 	})
 
-	if err := New(url).Push("sample_metric 1"); err != nil {
+	if err := New(url, dialTCP).Push("sample_metric 1"); err != nil {
 		t.Fatalf("Push() error = %v", err)
 	}
 }
@@ -72,7 +63,7 @@ func TestPushTracesNetworkStages(t *testing.T) {
 		readRequest(t, conn)
 		fmt.Fprint(conn, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 	})
-	pusher := New(url)
+	pusher := New(url, dialTCP)
 	var stages []string
 	pusher.Trace = func(stage string) {
 		stages = append(stages, stage)
@@ -81,26 +72,39 @@ func TestPushTracesNetworkStages(t *testing.T) {
 	if err := pusher.Push("sample_metric 1"); err != nil {
 		t.Fatalf("Push() error = %v", err)
 	}
-	want := "dial:start,dial:done,write:start,write:done,status:start,status:done,drain:start,drain:done,done"
+	want := "dial:start,dial:done,write:start,write:done,status:start,status:done,done"
 	if got := strings.Join(stages, ","); got != want {
 		t.Fatalf("trace stages = %q, want %q", got, want)
 	}
 }
 
-func TestPushTimesOutWhenResponseDoesNotFinish(t *testing.T) {
+func TestPushTimesOutWhenServerNeverAnswers(t *testing.T) {
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
 	url := serveOnce(t, func(conn net.Conn) {
 		readRequest(t, conn)
-		fmt.Fprint(conn, "HTTP/1.1 202 Accepted\r\nContent-Length: 1\r\n\r\n")
 		<-release
 	})
-	pusher := New(url)
+	pusher := New(url, dialTCP)
 	pusher.Timeout = 50 * time.Millisecond
 
 	if err := pusher.Push("sample_metric 1"); err == nil {
 		t.Fatal("Push() error = nil, want timeout")
 	}
+}
+
+func TestPushReportsErrorStatus(t *testing.T) {
+	url := serveOnce(t, func(conn net.Conn) {
+		readRequest(t, conn)
+		fmt.Fprint(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+	})
+	if err := New(url, dialTCP).Push("sample_metric 1"); !errors.Is(err, ErrStatus) || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("Push() error = %v, want a 400 error", err)
+	}
+}
+
+func dialTCP(address string, timeout time.Duration) (net.Conn, error) {
+	return net.DialTimeout("tcp", address, timeout)
 }
 
 func serveOnce(t *testing.T, handle func(net.Conn)) string {

@@ -45,6 +45,7 @@
 package main
 
 import (
+	"errors"
 	"image/color"
 	"machine"
 	"strconv"
@@ -52,16 +53,16 @@ import (
 
 	"esp32-s3-ex1/internal/console"
 	"esp32-s3-ex1/internal/pushgateway"
+	"esp32-s3-ex1/internal/sensorguard"
 	"esp32-s3-ex1/internal/sgp40"
+	"esp32-s3-ex1/internal/tcpdial"
+	"esp32-s3-ex1/internal/watchdog"
+	"esp32-s3-ex1/internal/wifilink"
 	"esp32-s3-ex1/internal/ws2812"
+
 	gasindex "github.com/zbum/sensirion-gas-index-go"
 
 	"tinygo.org/x/drivers/aht20"
-
-	"tinygo.org/x/drivers/netdev"
-	nl "tinygo.org/x/drivers/netlink"
-	"tinygo.org/x/espradio"
-	espnl "tinygo.org/x/espradio/netlink"
 
 	"tinygo.org/x/drivers/pixel"
 	"tinygo.org/x/drivers/st7789"
@@ -105,9 +106,24 @@ const (
 	// connection had not yet finished TIME_WAIT inside lneto's small TCP
 	// pool. 60 s gives the previous socket time to fully release.
 	pushIntervalTicks = 120
-	pushStallTimeout  = 15 * time.Second
-	pushResetTimeout  = 3 * time.Minute
+
+	// pushRetryDelay re-sends soon after a failure instead of waiting for the
+	// next regular push; pushFailsToRejoin failures in a row mean the link
+	// itself is suspect.
+	pushRetryDelay    = 10 * time.Second
+	pushFailsToRejoin = 2
 	wifiRetryInterval = 30 * time.Second
+
+	// pushResetTimeout restarts the board when nothing has reached the
+	// gateway for this long: one regular interval plus 3 minutes of recovery
+	// attempts. Measuring from the last success catches every failure mode,
+	// including pushes that fail at once rather than hang.
+	pushResetTimeout = 4 * time.Minute
+
+	// watchdogTimeout resets the chip when the main loop stops turning, or
+	// after a panic. It must exceed the longest block during boot, a WiFi
+	// join attempt (about 16 s) or DHCP (about 12 s).
+	watchdogTimeout = 60 * time.Second
 )
 
 // ldflags-injected credentials and Pushgateway target. Defaults make local
@@ -129,8 +145,17 @@ var (
 	vocIdx              *gasindex.VOC
 	pusher              *pushgateway.Pusher
 	pushAsync           *pushgateway.Async
+	link                *wifilink.Link
 	wifiReconnectResult chan error
 	lastWiFiReconnect   time.Time
+
+	bootTime   time.Time
+	lastPushOK time.Time // last proof that the gateway is reachable; loop start until then
+	pushFails  int       // consecutive failures
+	pushRetry  time.Time // when to re-send after a failure; zero if not pending
+
+	thGuard  sensorguard.Guard
+	vocGuard sensorguard.Guard
 
 	ledStrip  *ws2812.Device
 	ledPixels []color.RGBA
@@ -442,7 +467,10 @@ func setupSGP40() {
 	voc = dev
 	// Sensirion's Gas Index Algorithm assumes 1 Hz input — the main loop
 	// already polls at that cadence (500 ms tick, every other tick).
-	vocIdx = gasindex.NewVOC()
+	// Bus recovery runs this again; keep the baseline learned so far.
+	if vocIdx == nil {
+		vocIdx = gasindex.NewVOC()
+	}
 
 	if sn, err := dev.SerialNumber(); err != nil {
 		say("sgp40 serial err: " + err.Error())
@@ -517,42 +545,33 @@ func disableLED() {
 	_ = ledStrip.WriteColors(ledPixels)
 }
 
-// setupWiFi brings up the ESP32-S3 native radio via espradio's netlink
-// implementation and binds it as the default netdev for net/http. Skipped
-// when no SSID was injected at build time so the board still works as a
-// standalone display + sensor.
+// setupWiFi joins the network. Skipped when no SSID was injected at build time
+// so the board still works as a standalone display + sensor. On failure the
+// board keeps sampling locally until pushResetTimeout restarts it for a new try.
 func setupWiFi() {
 	if ssid == "" {
 		say("wifi: skipped (no SSID at build time)")
 		return
 	}
-	link := &espnl.Esplink{}
-	netdev.UseNetdev(link)
-
 	say("wifi: connecting to " + ssid)
-	if err := link.NetConnect(&nl.ConnectParams{
-		Ssid:       ssid,
-		Passphrase: password,
-	}); err != nil {
+	link = wifilink.New(watchdog.Feed)
+	if err := link.Connect(ssid, password); err != nil {
 		say("wifi err: " + err.Error())
 		return
 	}
-	if addr, err := link.GetHardwareAddr(); err == nil {
-		say("wifi mac: " + addr.String())
-	}
-	say("wifi: connected")
+	say("wifi: connected " + link.Addr().String())
 }
 
 // setupPusher builds the full Pushgateway URL once and keeps a Pusher in
 // the package var when WiFi + pushURL are usable. A nil pusher disables
 // every Push call downstream so the rest of the loop stays unconditional.
 func setupPusher() {
-	if pushURL == "" {
-		say("push: disabled (no PUSH_URL)")
+	if pushURL == "" || link == nil {
+		say("push: disabled (no SSID or PUSH_URL)")
 		return
 	}
 	full := pushURL + "/metrics/job/" + pushJob + "/instance/" + pushInstance
-	pusher = pushgateway.New(full)
+	pusher = pushgateway.New(full, link.Dial)
 	pusher.Trace = func(stage string) {
 		println("trace push", stage)
 	}
@@ -560,19 +579,28 @@ func setupPusher() {
 	say("push: " + full)
 }
 
-// maintainNetwork harvests asynchronous push results and repairs a Wi-Fi
-// outage without ever blocking sensor sampling. TinyGo 0.42 ignores the
-// timeout passed to net.DialTimeout, so a failed TCP handshake can otherwise
-// remain inside Dial forever.
+// maintainNetwork harvests asynchronous push results and repairs a broken
+// network without blocking sensor sampling: retry the push, then rejoin the
+// WiFi, then restart the board.
 func maintainNetwork() {
 	if pushAsync == nil {
 		return
 	}
+	now := time.Now()
 	if done, err := pushAsync.Poll(); done {
-		if err != nil {
-			sayColor("push err: "+err.Error(), colorPushErr)
-		} else {
+		if err == nil {
+			lastPushOK, pushFails, pushRetry = now, 0, time.Time{}
 			sayColor("push done", colorPushOK)
+		} else {
+			sayColor("push err: "+err.Error(), colorPushErr)
+			pushRetry = now.Add(pushRetryDelay)
+			if errors.Is(err, tcpdial.ErrRefused) || errors.Is(err, pushgateway.ErrStatus) {
+				// The gateway host answered, so our network is fine and a
+				// restart would not help.
+				lastPushOK, pushFails = now, 0
+			} else {
+				pushFails++
+			}
 		}
 	}
 
@@ -584,33 +612,43 @@ func maintainNetwork() {
 				sayColor("wifi reconnect err: "+err.Error(), colorPushErr)
 			} else {
 				sayColor("wifi reconnected", colorPushOK)
+				pushRetry = now
 			}
 		default:
 		}
 	}
 
-	now := time.Now()
-	if pushAsync.Stalled(now, pushResetTimeout) {
+	if now.Sub(lastPushOK) >= pushResetTimeout {
 		println("trace push unrecoverable; system restart")
 		sayColor("network recovery failed; restarting", colorPushErr)
 		time.Sleep(250 * time.Millisecond)
 		espRestart()
 		return
 	}
-	if !pushAsync.Stalled(now, pushStallTimeout) || wifiReconnectResult != nil {
+	// A link that never came up has no stack to repair; only a restart helps.
+	if pushFails < pushFailsToRejoin || pushAsync.Busy() || wifiReconnectResult != nil || !link.Up() {
 		return
 	}
 	if !lastWiFiReconnect.IsZero() && now.Sub(lastWiFiReconnect) < wifiRetryInterval {
 		return
 	}
 
-	println("trace push stalled; wifi reconnect:start")
+	println("trace push failing; wifi reconnect:start")
 	lastWiFiReconnect = now
 	result := make(chan error, 1)
 	wifiReconnectResult = result
 	go func() {
-		result <- espradio.Connect(espradio.STAConfig{SSID: ssid, Password: password})
+		result <- link.Rejoin()
 	}()
+}
+
+// recoverSensors re-initializes the I²C peripheral and both sensors. TinyGo's
+// I²C driver does not reset its FIFOs or state machine after a failed
+// transaction, so one bus glitch could break the transactions after it.
+func recoverSensors() {
+	say("i2c: re-initializing sensors")
+	setupAHT20()
+	setupSGP40()
 }
 
 // fmtF is a small helper for formatting a float32 with a fixed precision —
@@ -661,6 +699,7 @@ func sampleAndMaybePush(i int) {
 		haveIdx bool
 		vocVal  int32
 	)
+	needRecovery := false
 	traceCycle(i, "start")
 
 	if rh != nil {
@@ -668,11 +707,20 @@ func sampleAndMaybePush(i int) {
 		if err := rh.Read(); err != nil {
 			traceCycle(i, "aht:read:error")
 			say("aht20 err: " + err.Error())
+		} else if !thGuard.Fresh(uint64(rh.RawTemp())<<32 | uint64(rh.RawHumidity())) {
+			// Drop the sample: a frozen value must not look like a live one.
+			traceCycle(i, "aht:read:frozen")
+			say("aht20 err: reading frozen")
 		} else {
 			traceCycle(i, "aht:read:done")
 			tempC, humPct, haveTH = rh.Celsius(), rh.RelHumidity(), true
 			say("temp: " + fmtF(tempC, 1) + "C  rh: " + fmtF(humPct, 1) + "%")
 		}
+	}
+	if haveTH {
+		thGuard.Good()
+	} else if thGuard.Bad() {
+		needRecovery = true
 	}
 
 	if voc != nil {
@@ -682,9 +730,13 @@ func sampleAndMaybePush(i int) {
 		if err != nil {
 			traceCycle(i, "sgp:measure:error")
 			say("voc err: " + err.Error())
+			if vocGuard.Bad() {
+				needRecovery = true
+			}
 		} else {
 			traceCycle(i, "sgp:measure:done")
 			vocRaw, haveVOC = raw, true
+			vocGuard.Good()
 			// Capture the blackout flag BEFORE Process advances the internal
 			// uptime — otherwise the sample that exits blackout returns 0 yet
 			// InBlackout() already reads false, which would mis-tag it as oob.
@@ -714,6 +766,12 @@ func sampleAndMaybePush(i int) {
 		}
 	}
 
+	if needRecovery {
+		traceCycle(i, "i2c:recover:start")
+		recoverSensors()
+		traceCycle(i, "i2c:recover:done")
+	}
+
 	// Sampling cadence is 1 Hz (Sensirion algorithm dynamics) and the
 	// dashboard rides the same cadence now that the row backbuffer
 	// eliminates the per-row flash — DrawBitmap replaces the row in a
@@ -727,7 +785,9 @@ func sampleAndMaybePush(i int) {
 	// algorithm's learned dynamics intact; the network push, by contrast, is
 	// rate-limited by the small lneto TCP socket pool — so the two cadences
 	// are split: sampling runs every call, pushing only every pushIntervalTicks.
-	if pusher == nil || i%pushIntervalTicks != 0 {
+	// A failed push is repeated early, but not while WiFi is being rejoined.
+	due := i%pushIntervalTicks == 0 || !pushRetry.IsZero() && !time.Now().Before(pushRetry)
+	if pusher == nil || !due || wifiReconnectResult != nil {
 		traceCycle(i, "done")
 		return
 	}
@@ -742,10 +802,10 @@ func sampleAndMaybePush(i int) {
 	if haveIdx {
 		body += "sgp40_voc_index " + strconv.FormatInt(int64(vocVal), 10) + "\n"
 	}
-	if body == "" {
-		traceCycle(i, "done:no-metrics")
-		return
-	}
+	// Always sent, so a push still proves the board is alive when both sensors
+	// are down, and a drop to zero in Grafana shows a restart.
+	body += "device_uptime_seconds " + strconv.FormatInt(int64(time.Since(bootTime)/time.Second), 10) + "\n"
+	pushRetry = time.Time{}
 	if !pushAsync.Start(body) {
 		traceCycle(i, "push:busy")
 		sayColor("push skipped: previous request still running", colorPushErr)
@@ -756,11 +816,15 @@ func sampleAndMaybePush(i int) {
 }
 
 func main() {
+	// First, so a hang or panic anywhere below resets the board.
+	watchdog.Start(watchdogTimeout)
+	bootTime = time.Now()
 	time.Sleep(2 * time.Second)
 
 	setupDisplay()
 	say("ST7789V3 + SGP40 + AHT20")
 	say("---------------------------------")
+	say("reset cause: " + strconv.FormatUint(uint64(watchdog.ResetCause()), 10))
 	// AHT20 first: bus init + sensor handshake completes before SGP40
 	// touches I²C0. Reversing the order leaves AHT20's first transaction
 	// racing SGP40's and is what tripped the earlier debug session.
@@ -781,7 +845,9 @@ func main() {
 	switchToDashboard()
 	drawDashboard(0, 0, 0, 0, false, false, false)
 
+	lastPushOK = time.Now()
 	for i := 0; ; i++ {
+		watchdog.Feed()
 		cycleLED(i)
 		// Sampling at 1 Hz (every other 500 ms tick) is required by the
 		// Sensirion Gas Index Algorithm to keep its learned baseline /
