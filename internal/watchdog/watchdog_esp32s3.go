@@ -51,14 +51,22 @@ func Start(timeout time.Duration) {
 	started = true
 }
 
-// Feed restarts the timeout. It also turns the watchdog back on if something
-// disabled it since Start: espradio does so while initializing the radio.
+// Feed restarts the timeout, and re-arms the watchdog if needed.
 func Feed() {
 	esp.RTC_CNTL.WDTWPROTECT.Set(writeKey)
 	esp.RTC_CNTL.WDTFEED.Set(1 << 31)
-	if started && !Armed() {
-		esp.RTC_CNTL.SetWDTCONFIG0_WDT_EN(1)
+	esp.RTC_CNTL.WDTWPROTECT.Set(0)
+	Rearm()
+}
+
+// Rearm turns the watchdog back on, without feeding it, if something disabled
+// it since Start: espradio does so while initializing the radio.
+func Rearm() {
+	if !started || Armed() {
+		return
 	}
+	esp.RTC_CNTL.WDTWPROTECT.Set(writeKey)
+	esp.RTC_CNTL.SetWDTCONFIG0_WDT_EN(1)
 	esp.RTC_CNTL.WDTWPROTECT.Set(0)
 }
 

@@ -555,6 +555,16 @@ func setupWiFi() {
 	}
 	say("wifi: connecting to " + ssid)
 	link = wifilink.New(watchdog.Feed)
+	// The radio driver turns the watchdog off early in its initialization.
+	// Re-arm from the side, without feeding, so a hang in there still resets.
+	joining := true
+	go func() {
+		for joining {
+			watchdog.Rearm()
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	defer func() { joining = false }()
 	if err := link.Connect(ssid, password); err != nil {
 		say("wifi err: " + err.Error())
 		return
