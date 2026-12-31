@@ -1,0 +1,99 @@
+# Slack alert when an ESP32 sensor board stops reporting.
+# Setup and required environment variables: docs/grafana-slack-alert.md
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: esp32-slack
+    receivers:
+      - uid: esp32-slack
+        type: slack
+        settings:
+          url: $SLACK_WEBHOOK_URL
+          title: '{{ if eq .Status "firing" }}:rotating_light: 센서 멈춤{{ else }}:white_check_mark: 센서 복구{{ end }}'
+          text: '{{ range .Alerts }}{{ .Annotations.summary }}{{ "\n" }}{{ end }}'
+
+groups:
+  - orgId: 1
+    name: esp32-freeze
+    folder: ESP32
+    interval: 1m
+    rules:
+      # The Pushgateway keeps serving the last value forever, so a dead board
+      # looks like a flat line. push_time_seconds is when it last pushed.
+      - uid: esp32-push-stalled
+        title: ESP32 push 멈춤
+        condition: C
+        for: 1m
+        noDataState: Alerting
+        execErrState: Error
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: $PROMETHEUS_DS_UID
+            model:
+              refId: A
+              instant: true
+              range: false
+              # The "and" keeps only groups that carry our sensor metric, so
+              # other jobs using the same Pushgateway never alert here.
+              expr: (time() - push_time_seconds) and on (job, instance) aht20_temperature_celsius
+          - refId: C
+            relativeTimeRange: { from: 0, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [300] }
+        labels: { severity: critical }
+        annotations:
+          summary: '{{ $labels.job }}/{{ $labels.instance }}: 5분 넘게 데이터가 오지 않습니다. 그래프의 값은 마지막 값입니다.'
+        notification_settings:
+          receiver: esp32-slack
+          group_by: [grafana_folder, alertname, job, instance]
+          group_wait: 10s
+          group_interval: 1m # also how soon the recovery message goes out
+          repeat_interval: 4h
+
+      # The board still pushes, but the temperature is frozen: the sensor died
+      # and the Pushgateway keeps its last value. A live AHT20 always jitters.
+      - uid: esp32-temperature-frozen
+        title: ESP32 온도값 고정
+        condition: C
+        for: 1m
+        noDataState: OK # covered by the rule above
+        execErrState: Error
+        data:
+          - refId: A
+            relativeTimeRange: { from: 1800, to: 0 }
+            datasourceUid: $PROMETHEUS_DS_UID
+            model:
+              refId: A
+              instant: true
+              range: false
+              # Requires 30 min of history, and a live push so that a dead
+              # board raises only the alert above.
+              expr: >-
+                changes(aht20_temperature_celsius[30m])
+                and on (job, instance) (time() - push_time_seconds < 300)
+                and on (job, instance) (aht20_temperature_celsius offset 30m)
+          - refId: C
+            relativeTimeRange: { from: 0, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: lt, params: [1] }
+        labels: { severity: warning }
+        annotations:
+          summary: '{{ $labels.job }}/{{ $labels.instance }}: push는 정상이지만 온도값이 30분째 그대로입니다. AHT20 센서와 배선을 확인하세요.'
+        notification_settings:
+          receiver: esp32-slack
+          group_by: [grafana_folder, alertname, job, instance]
+          group_wait: 10s
+          group_interval: 1m # also how soon the recovery message goes out
+          repeat_interval: 4h

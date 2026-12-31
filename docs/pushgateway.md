@@ -127,19 +127,33 @@ sgp40_voc_raw{instance="sgp40",job="esp32-s3-ex1"} 28664
 gauge 로 잡고 싶으면 `internal/pushgateway/pushgateway.go` 의 호출부에서 헤더
 줄을 함께 보내도록 확장하면 된다.
 
+`device_uptime_seconds`(부팅 후 경과 초)는 항상 함께 실린다. 그래프가 0 으로
+떨어진 지점이 재부팅 시각이다. 시리얼의 `reset cause` 는 1=전원, 3=네트워크 복구용
+재부팅, 16=워치독(펌웨어 멈춤 또는 panic)이다.
+
+멈춤을 Slack 으로 알리는 방법은 [grafana-slack-alert.md](grafana-slack-alert.md) 참고.
+
 ## 5. 코드 구성
 
 - **`internal/pushgateway/pushgateway.go`** — raw TCP 기반의 얇은 HTTP 래퍼.
-  연결과 요청/응답 I/O 전체에 기본 10초 제한 시간을 적용하고, trailing
-  newline 처리 및 3xx 이상 status 에서 에러를 돌려준다. 시리얼의
-  `trace push <stage>` 로그는 dial/write/status/drain 중 정지 위치를 보여준다.
-  TinyGo 0.42가 TCP dial timeout을 적용하지 않는 경우에 대비해 push는 센서
-  루프 밖의 goroutine에서 실행한다. 15초 이상 완료되지 않으면 센서와 화면은
-  계속 갱신하면서 Wi-Fi 재연결을 시작하고, 실패 시 30초 간격으로 재시도한다.
-  최초 push 정지 후 3분 동안 회복되지 않으면 ESP32를 재부팅하여 Wi-Fi와 TCP
-  스택을 모두 초기화한다(재부팅 전 약 6회의 재연결 기회).
-- **`main.go::setupWiFi`** — `espradio/netlink.Esplink` 를 `drivers/netdev`
-  에 바인딩하고 `NetConnect` 호출. SSID 가 비어 있으면 즉시 리턴.
+  연결과 요청/응답 I/O 에 각각 기본 10초 제한 시간을 적용하고, trailing
+  newline 처리 및 2xx 가 아닌 status 에서 에러를 돌려준다. 시리얼의
+  `trace push <stage>` 로그는 dial/write/status 중 정지 위치를 보여준다.
+  push 는 센서 루프 밖의 goroutine 에서 실행한다.
+- **`internal/tcpdial`** — 제한 시간이 있는 TCP 연결. TinyGo 의 `net.Dial` 은
+  SYN 하나만 유실돼도 영원히 멈추고, 끊긴 연결이 하나뿐인 TCP 슬롯을 계속
+  차지할 수 있어서 쓰지 않는다.
+- **`internal/wifilink`** — WiFi 접속·DHCP·재접속. `espradio/netlink` 를 대신한다.
+- **`internal/watchdog`** — ESP32-S3 RTC 워치독. 메인 루프가 60초 동안 돌지
+  않거나 panic 이 나면 칩을 리셋한다.
+- **`internal/sensorguard`** — 센서가 10회 연속 실패하거나 같은 원시값을
+  60회 반복하면 I²C 와 센서를 다시 초기화하게 한다.
+- **`main.go::maintainNetwork`** — 단계별 복구. push 실패 → 10초 뒤 재시도 →
+  2회 연속 실패하면 WiFi 재접속(30초 간격) → 마지막 성공 후 4분이 지나면
+  재부팅. 게이트웨이 호스트가 연결 거부나 HTTP 에러로라도 응답하면 네트워크는
+  정상이므로 재부팅하지 않는다.
+- **`main.go::setupWiFi`** — `wifilink` 로 접속. SSID 가 비어 있으면 즉시 리턴.
+  실패하면 로컬 측정만 하다가 4분 뒤 재부팅해 다시 시도한다.
 - **`main.go::setupPusher`** — `pushURL` + job + instance 를 합쳐 Pusher 를
   생성하고 패키지 변수에 저장.
 - **`main.go::sampleAndMaybePush`** — 매 1초 cycle 의 측정 + 조건부 push.
@@ -147,7 +161,7 @@ gauge 로 잡고 싶으면 `internal/pushgateway/pushgateway.go` 의 호출부�
   라인을 한 body 로 묶어 POST. 한쪽 센서가 빠져도 나머지 라인은 그대로 push.
 - **`main.go::main` 루프** — `cycleLED` + 1Hz `sampleAndMaybePush` 호출만
   한다. WiFi 가 꺼져 있거나 push 가 실패해도 시리얼/디스플레이는 계속
-  동작하고, 3분간 복구되지 않으면 네트워크 스택 초기화를 위해 재부팅한다.
+  동작하고, 4분간 복구되지 않으면 네트워크 스택 초기화를 위해 재부팅한다.
 
 ## 6. 인터벌 / 부하
 

@@ -7,26 +7,31 @@
 //	POST  http://<host>:<port>/metrics/job/<job>/instance/<instance>
 //	body  metric_name 1234\n
 //
-// The implementation uses raw net.Dial + a hand-written HTTP/1.1 request
-// instead of net/http on purpose. TinyGo on ESP32-S3 runs over the lneto
-// stack via espradio, and lneto's TCP socket pool is small. net/http kept
-// recycled connections sitting in TIME_WAIT for tens of seconds and the
-// pool would exhaust after a handful of POSTs (lneto.ErrExhausted).
-// Driving a fresh dial-write-close cycle with "Connection: close" pushes
-// the TIME_WAIT onto the server side, which is the same shape the
-// tinygo-air-measurer project arrived at for the same reason.
+// The implementation uses a fresh connection per push and a hand-written
+// HTTP/1.1 request instead of net/http on purpose. TinyGo on ESP32-S3 runs
+// over the lneto stack, which has a single TCP slot here: a pooled or
+// lingering connection would starve the next push.
 package pushgateway
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
-	"io"
 	"net"
 	"strings"
 	"time"
 )
 
+// ErrStatus is wrapped by the error Push returns when the server answered with
+// a non-2xx status. The network works; the request or the server is at fault.
+var ErrStatus = errors.New("pushgateway")
+
 const defaultTimeout = 10 * time.Second
+
+// DialFunc opens a TCP connection to a "host:port" address and must return
+// within a small multiple of timeout. net.DialTimeout does not qualify on
+// TinyGo, which ignores the timeout.
+type DialFunc func(address string, timeout time.Duration) (net.Conn, error)
 
 // Pusher targets a single Pushgateway URL of the form
 // "http://<host>:<port>/metrics/job/<job>/instance/<instance>".
@@ -39,18 +44,17 @@ type Pusher struct {
 	// potentially blocking network operations. It may be nil.
 	Trace func(string)
 
+	dial DialFunc
 	addr string
 	path string
 	host string
 }
 
-// Async runs at most one Push in a background goroutine. This keeps a broken
-// network dial from blocking sensor sampling on TinyGo targets whose net
-// package does not enforce DialTimeout.
+// Async runs at most one Push in a background goroutine, so a slow or failing
+// push does not block sensor sampling.
 type Async struct {
-	push    func(string) error
-	result  chan error
-	started time.Time
+	push   func(string) error
+	result chan error
 }
 
 // NewAsync wraps push with single-flight asynchronous execution.
@@ -63,12 +67,14 @@ func (a *Async) Start(body string) bool {
 	}
 	result := make(chan error, 1)
 	a.result = result
-	a.started = time.Now()
 	go func() {
 		result <- a.push(body)
 	}()
 	return true
 }
+
+// Busy reports whether a push is in flight or its result was not polled yet.
+func (a *Async) Busy() bool { return a != nil && a.result != nil }
 
 // Poll reports a completed push. done is false while idle or still running.
 func (a *Async) Poll() (done bool, err error) {
@@ -78,16 +84,10 @@ func (a *Async) Poll() (done bool, err error) {
 	select {
 	case err := <-a.result:
 		a.result = nil
-		a.started = time.Time{}
 		return true, err
 	default:
 		return false, nil
 	}
-}
-
-// Stalled reports whether the current push has exceeded timeout.
-func (a *Async) Stalled(now time.Time, timeout time.Duration) bool {
-	return a != nil && a.result != nil && timeout > 0 && now.Sub(a.started) >= timeout
 }
 
 func (p *Pusher) trace(stage string) {
@@ -97,10 +97,11 @@ func (p *Pusher) trace(stage string) {
 }
 
 // New constructs a Pusher and pre-parses the URL into host/path components
-// so Push doesn't have to reparse on every call. Returns an empty-URL Pusher
+// so Push doesn't have to reparse on every call. dial opens the connection for
+// each push. Returns an empty-URL Pusher
 // if url cannot be split — Push will then return an error on each call.
-func New(url string) *Pusher {
-	p := &Pusher{URL: url, Timeout: defaultTimeout}
+func New(url string, dial DialFunc) *Pusher {
+	p := &Pusher{URL: url, dial: dial, Timeout: defaultTimeout}
 	if !strings.HasPrefix(url, "http://") {
 		return p
 	}
@@ -121,8 +122,12 @@ func New(url string) *Pusher {
 	return p
 }
 
-// Push opens a fresh TCP connection, writes a single HTTP/1.1 POST with
-// "Connection: close", drains the response, and closes the socket. Errors
+// Push opens a fresh TCP connection, writes a single HTTP/1.1 POST, reads the
+// response status, and closes the socket.
+//
+// The request deliberately does not ask for "Connection: close". When the
+// server closes first, lneto discards received data that has not been read
+// yet, so a push that succeeded could be reported as failed. Errors
 // from any of those steps come back to the caller verbatim — including
 // lneto.ErrExhausted, which surfaces as "resource exhausted" and means the
 // host stack ran out of sockets and the push needs to be tried later.
@@ -139,7 +144,7 @@ func (p *Pusher) Push(body string) error {
 		timeout = defaultTimeout
 	}
 	p.trace("dial:start")
-	conn, err := net.DialTimeout("tcp", p.addr, timeout)
+	conn, err := p.dial(p.addr, timeout)
 	if err != nil {
 		return err
 	}
@@ -154,7 +159,6 @@ func (p *Pusher) Push(body string) error {
 	fmt.Fprintf(w, "POST %s HTTP/1.1\r\n", p.path)
 	fmt.Fprintf(w, "Host: %s\r\n", p.host)
 	fmt.Fprintf(w, "User-Agent: TinyGo\r\n")
-	fmt.Fprintf(w, "Connection: close\r\n")
 	fmt.Fprintf(w, "Content-Type: text/plain\r\n")
 	fmt.Fprintf(w, "Content-Length: %d\r\n", len(body))
 	fmt.Fprintf(w, "\r\n")
@@ -171,18 +175,9 @@ func (p *Pusher) Push(body string) error {
 		return err
 	}
 	p.trace("status:done")
-	// Drain the rest of the response so the server can finish its FIN and
-	// our socket can fully close — without this, lneto sometimes keeps the
-	// half-closed socket around long enough to starve subsequent pushes.
-	p.trace("drain:start")
-	if _, err := io.Copy(io.Discard, r); err != nil {
-		return err
-	}
-	p.trace("drain:done")
-
 	status = strings.TrimSpace(status)
 	if !strings.HasPrefix(status, "HTTP/1.1 2") && !strings.HasPrefix(status, "HTTP/1.0 2") {
-		return fmt.Errorf("pushgateway: %s", status)
+		return fmt.Errorf("%w: %s", ErrStatus, status)
 	}
 	p.trace("done")
 	return nil
