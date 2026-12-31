@@ -554,6 +554,9 @@ func setupWiFi() {
 		return
 	}
 	say("wifi: connecting to " + ssid)
+	if password == "" {
+		say("wifi: PASSWORD IS EMPTY (build with PASSWORD=...)")
+	}
 	link = wifilink.New(watchdog.Feed)
 	// The radio driver turns the watchdog off early in its initialization.
 	// Re-arm from the side, without feeding, so a hang in there still resets.

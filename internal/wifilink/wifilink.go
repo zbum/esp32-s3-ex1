@@ -22,6 +22,13 @@ import (
 
 const pollInterval = 5 * time.Millisecond
 
+// ErrSecurity means the network was found but its security does not match our
+// settings. The usual cause is an empty passphrase for a protected network.
+var ErrSecurity = errors.New("network found, but security does not match (error 210)")
+
+// reasonIncompatibleSecurity is WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY.
+const reasonIncompatibleSecurity = espradio.Error(210)
+
 // Link is a joined network. Create it with New, then call Connect once.
 type Link struct {
 	stack  *espradio.Stack
@@ -87,7 +94,13 @@ func (l *Link) Connect(ssid, passphrase string) error {
 
 // Rejoin associates with the network again after an outage, keeping the running
 // TCP/IP stack and its DHCP address. It blocks for up to about 15 s.
-func (l *Link) Rejoin() error { return espradio.Connect(l.sta) }
+func (l *Link) Rejoin() error {
+	err := espradio.Connect(l.sta)
+	if err == reasonIncompatibleSecurity {
+		return ErrSecurity
+	}
+	return err
+}
 
 // Up reports whether Connect succeeded.
 func (l *Link) Up() bool { return l.stack != nil }

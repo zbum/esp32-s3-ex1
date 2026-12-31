@@ -16,6 +16,9 @@ PUSH_INSTANCE ?= esp32-s3
 
 LDFLAGS =
 ifneq ($(strip $(SSID)),)
+ifeq ($(strip $(PASSWORD)),)
+$(warning PASSWORD is empty: the board can only join an open WiFi network)
+endif
 LDFLAGS = -ldflags="\
  -X main.ssid=$(SSID) \
  -X main.password=$(PASSWORD) \

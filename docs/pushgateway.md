@@ -185,6 +185,7 @@ gauge 로 잡고 싶으면 `internal/pushgateway/pushgateway.go` 의 호출부�
 | 증상 | 점검 |
 |------|------|
 | `wifi err: ...` | SSID/PASSWORD 오타, 2.4 GHz 대역인지 확인 (ESP32-S3 는 2.4 GHz only). |
+| `wifi err: ... (error 210)` | 공유기는 찾았지만 보안 설정이 맞지 않음. 대부분 `PASSWORD` 없이 빌드한 경우이며, 이때 부팅 로그에 `PASSWORD IS EMPTY` 가 나온다. 비밀번호에 `$` 가 있으면 make 에서는 `$$` 로 써야 한다. 비밀번호가 맞다면 공유기가 WPA3 전용이거나 PMF 필수인지 확인. |
 | `push err: dial tcp: ...` | `PUSH_URL` 호스트가 보드와 같은 LAN 인지, 방화벽이 9091 열려 있는지. |
 | `push err: status 400` | 보통 body 가 빈 줄로 끝나지 않은 경우. `pushgateway.Push` 가 자동 trailing newline 을 붙이지만 메트릭 이름에 공백이 들어가면 거부됨. |
 | `push err: status 405` | URL 끝의 `job/.../instance/...` 경로 오타. 게이트웨이는 정확한 `/metrics/job/X` 형식을 요구. |
