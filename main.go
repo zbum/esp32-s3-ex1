@@ -840,6 +840,13 @@ func main() {
 		say("cpu freq: " + strconv.FormatUint(uint64(freq), 10))
 	}
 
+	watchdog.Feed()
+	if watchdog.Armed() {
+		say("watchdog: armed")
+	} else {
+		say("watchdog: NOT running")
+	}
+
 	// Drop the scrolling boot console; the TFT becomes a static dashboard
 	// from here on. Serial keeps receiving every say() call.
 	switchToDashboard()

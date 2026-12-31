@@ -41,6 +41,7 @@ func (l *Link) Connect(ssid, passphrase string) error {
 	if err := espradio.Enable(espradio.Config{Logging: espradio.LogLevelError}); err != nil {
 		return err
 	}
+	l.feed() // Enable turns every watchdog off; this re-arms ours.
 	if err := espradio.Start(); err != nil {
 		return err
 	}

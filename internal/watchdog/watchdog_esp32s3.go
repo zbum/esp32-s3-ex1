@@ -27,6 +27,8 @@ const (
 	resetPulse = 7 // longest reset pulse (3.2 us)
 )
 
+var started bool
+
 // Start arms the watchdog. The chip resets unless Feed is called at least once
 // per timeout.
 func Start(timeout time.Duration) {
@@ -46,14 +48,22 @@ func Start(timeout time.Duration) {
 	esp.RTC_CNTL.WDTFEED.Set(1 << 31)
 	esp.RTC_CNTL.SetWDTCONFIG0_WDT_EN(1)
 	esp.RTC_CNTL.WDTWPROTECT.Set(0)
+	started = true
 }
 
-// Feed restarts the timeout.
+// Feed restarts the timeout. It also turns the watchdog back on if something
+// disabled it since Start: espradio does so while initializing the radio.
 func Feed() {
 	esp.RTC_CNTL.WDTWPROTECT.Set(writeKey)
 	esp.RTC_CNTL.WDTFEED.Set(1 << 31)
+	if started && !Armed() {
+		esp.RTC_CNTL.SetWDTCONFIG0_WDT_EN(1)
+	}
 	esp.RTC_CNTL.WDTWPROTECT.Set(0)
 }
+
+// Armed reports whether the hardware watchdog is running.
+func Armed() bool { return esp.RTC_CNTL.GetWDTCONFIG0_WDT_EN() != 0 }
 
 // ResetCause returns the raw cause of the last reset. Notable values: 1 =
 // power-on, 3 = espRestart, 16 = RTC watchdog, i.e. the firmware hung or panicked.
